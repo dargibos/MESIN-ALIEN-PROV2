@@ -1,0 +1,30 @@
+{
+  "id": "./?app=alien-engine-pro-v2",
+  "name": "ALIEN ENGINE PRO V2",
+  "short_name": "ALIEN V2",
+  "description": "ALIEN ENGINE PRO V2 \u2014 Terisolasi dari V1, siap dengan riwayat pasaran 24 jam",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "fullscreen",
+  "display_override": [
+    "fullscreen",
+    "standalone"
+  ],
+  "orientation": "any",
+  "background_color": "#020617",
+  "theme_color": "#0b1120",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
