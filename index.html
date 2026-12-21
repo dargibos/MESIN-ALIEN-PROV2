@@ -2715,6 +2715,10 @@
       }
       saved.aj8UpdatedFor = hasil4d;
     }
+    if (saved.hedge3Meta && saved.hedge3UpdatedFor !== hasil4d) {
+      updateHedge3Weights(saved, hasil4d);
+      saved.hedge3UpdatedFor = hasil4d;
+    }
     saved.evaluatedFor = hasil4d;
     if (!Array.isArray(saved.evaluatedList)) saved.evaluatedList = [];
     if (!saved.evaluatedList.includes(hasil4d)) saved.evaluatedList.push(hasil4d);
@@ -3688,6 +3692,100 @@
     }
   }
 
+  // HedgeAI Mandiri 3 Sektor (CB 1D, MK 2D, Naga 3D) - terisolasi di db.hedge3_ai (v12_v2)
+  const _HEDGE3_CFG = {
+    cb:   { prior: [0.35, 0.25, 0.15, 0.10, 0.15], lr: 0.08, reg: 0.02 },
+    mk:   { prior: [0.50, 0.20, 0.10, 0.10, 0.10], lr: 0.08, reg: 0.02 },
+    naga: { prior: [0.40, 0.25, 0.20, 0.15],       lr: 0.10, reg: 0.02 },
+    bbfs: { prior: [0.50, 0.20, 0.10, 0.10, 0.10], lr: 0.15, reg: 0.02 }
+  };
+  function _hedge3NormW(arr, fallback) {
+    if (!Array.isArray(arr) || arr.length !== fallback.length) return [...fallback];
+    const clean = arr.map(v => (Number.isFinite(v) && v > 0 ? v : 0.02));
+    const s = clean.reduce((a, b) => a + b, 0);
+    return s > 0 ? clean.map(v => v / s) : [...fallback];
+  }
+  function getHedge3State() {
+    if (!db.hedge3_ai || typeof db.hedge3_ai !== "object") db.hedge3_ai = {};
+    for (const k of ["cb", "mk", "naga", "bbfs"]) {
+      const cfg = _HEDGE3_CFG[k];
+      if (!db.hedge3_ai[k] || !Array.isArray(db.hedge3_ai[k].w) || db.hedge3_ai[k].w.length !== cfg.prior.length) {
+        db.hedge3_ai[k] = { w: [...cfg.prior], steps: 0 };
+      } else {
+        db.hedge3_ai[k].w = _hedge3NormW(db.hedge3_ai[k].w, cfg.prior);
+      }
+    }
+    return db.hedge3_ai;
+  }
+  function _hedge3UpdateOne(st, cfg, rewards) {
+    if (!Array.isArray(rewards) || rewards.length !== cfg.prior.length) return;
+    const nw = st.w.map((wi, i) => {
+      const ri = Number.isFinite(rewards[i]) ? Math.max(0, Math.min(1, rewards[i])) : 0;
+      const u = (1 - cfg.reg) * (wi * Math.exp(cfg.lr * (ri - 0.5))) + cfg.reg * cfg.prior[i];
+      return Math.max(0.02, u);
+    });
+    const s = nw.reduce((a, b) => a + b, 0);
+    st.w = nw.map(v => v / s);
+    st.steps = (Number(st.steps) || 0) + 1;
+  }
+  function updateHedge3Weights(saved, hasil4d) {
+    const meta = saved && saved.hedge3Meta;
+    if (!meta || typeof hasil4d !== "string" || hasil4d.length !== 4) return;
+    const tSet = new Set(hasil4d.split("").map(Number));
+    const st = getHedge3State();
+    if (Array.isArray(meta.cbTop2) && meta.cbTop2.length === _HEDGE3_CFG.cb.prior.length) {
+      const rew = meta.cbTop2.map(pair => {
+        if (!Array.isArray(pair) || !pair.length) return 0;
+        let h = 0;
+        for (const d of pair) if (tSet.has(Number(d))) h++;
+        return h / pair.length;
+      });
+      _hedge3UpdateOne(st.cb, _HEDGE3_CFG.cb, rew);
+    }
+    if (Array.isArray(meta.mkPairs) && meta.mkPairs.length === _HEDGE3_CFG.mk.prior.length) {
+      const rew = meta.mkPairs.map(prs =>
+        Array.isArray(prs) && prs.some(p => Array.isArray(p) && p.length === 2 && tSet.has(Number(p[0])) && tSet.has(Number(p[1]))) ? 1 : 0
+      );
+      _hedge3UpdateOne(st.mk, _HEDGE3_CFG.mk, rew);
+    }
+    if (Array.isArray(meta.nagaTop2) && meta.nagaTop2.length === _HEDGE3_CFG.naga.prior.length) {
+      const rew = meta.nagaTop2.map(tris => {
+        if (!Array.isArray(tris) || !tris.length) return 0;
+        let best = 0;
+        for (const tri of tris) {
+          if (!Array.isArray(tri)) continue;
+          let ov = 0;
+          const seen = new Set();
+          for (const d of tri) {
+            const n = Number(d);
+            if (!seen.has(n) && tSet.has(n)) { seen.add(n); ov++; }
+          }
+          if (ov > best) best = ov;
+        }
+        return best === 3 ? 1.0 : (best === 2 ? 0.30 : 0.0);
+      });
+      _hedge3UpdateOne(st.naga, _HEDGE3_CFG.naga, rew);
+    }
+    if (Array.isArray(meta.bbfsTop6) && meta.bbfsTop6.length === _HEDGE3_CFG.bbfs.prior.length) {
+      const dAll = hasil4d.split("").map(Number);
+      const d3b = dAll.slice(1);
+      const rew = meta.bbfsTop6.map(arr => {
+        if (!Array.isArray(arr) || !arr.length) return 0;
+        const bs = new Set(arr.map(Number));
+        const h4 = dAll.every(x => bs.has(x)) ? 1 : 0;
+        const h3b = d3b.every(x => bs.has(x)) ? 1 : 0;
+        return 0.70 * h4 + 0.30 * h3b;
+      });
+      const cfg = _HEDGE3_CFG.bbfs;
+      const nw = st.bbfs.w.map((wi, i) => {
+        const u = (1 - cfg.reg) * (wi * Math.exp(cfg.lr * (rew[i] - 0.16))) + cfg.reg * cfg.prior[i];
+        return Math.max(0.02, u);
+      });
+      const s = nw.reduce((a, b) => a + b, 0);
+      st.bbfs.w = nw.map(v => v / s);
+      st.bbfs.steps = (Number(st.bbfs.steps) || 0) + 1;
+    }
+  }
   function computeAlienPrediction(nama) {
     const info = db.markets[nama] || { jadwal: "TIAP HARI", jam_result: "00:00", jam_tutup: "00:00:00 WIB", riwayat: [], paito_hist: [] };
     normalizeMarketData(info);
@@ -4386,9 +4484,75 @@
       if (_v35GlbLastTs[a] !== _v35GlbLastTs[b]) return _v35GlbLastTs[a] - _v35GlbLastTs[b];
       return a - b;
     });
-    // v35: CB 1D memakai AR Cold Global (fallback unionProb jika belum ada data)
-    if (hasData && /^\d{4}$/.test(last4)) {
-      cbList.sort((a, b) => _v35ArColdOrder.indexOf(a.digit) - _v35ArColdOrder.indexOf(b.digit));
+    // CB 1D v41: HedgeAI Mandiri (5 pola: VarStable, D70/P30, Peak, Cold100, CleanGap)
+    const _hedgeSt = getHedge3State();
+    const _hNorm01 = (arr) => {
+      let mn = Infinity, mx = -Infinity;
+      for (let i = 0; i < arr.length; i++) { if (arr[i] < mn) mn = arr[i]; if (arr[i] > mx) mx = arr[i]; }
+      const sp = mx - mn;
+      return sp > 1e-12 ? arr.map(v => (v - mn) / sp) : arr.map(() => 0);
+    };
+    const _hTopK = (arr, k) => Array.from({ length: 10 }, (_, d) => d).sort((a, b) => arr[b] - arr[a]).slice(0, k);
+    let _cbHedgeTop2Meta = null;
+    let _cbBlendNorm = null;
+    if (hasData && n15 >= 1) {
+      const _cbGap = Array(10).fill(n15 + 1);
+      const _cbIdx = Array.from({ length: 10 }, () => []);
+      for (let i = 0; i < n15; i++) {
+        const rs = String(riw15[i] || "");
+        const seen = new Set();
+        for (let ch = 0; ch < rs.length; ch++) {
+          const d = parseInt(rs[ch], 10);
+          if (d >= 0 && d <= 9) seen.add(d);
+        }
+        seen.forEach(d => {
+          if (_cbGap[d] > n15) _cbGap[d] = i;
+          _cbIdx[d].push(i);
+        });
+      }
+      const _cbDueRaw = Array(10).fill(0), _cbVarRaw = Array(10).fill(0);
+      for (let d = 0; d < 10; d++) {
+        const arr = _cbIdx[d];
+        if (arr.length >= 2) {
+          let sumIv = 0; const ivs = [];
+          for (let k = 0; k < arr.length - 1; k++) { const iv = arr[k + 1] - arr[k]; ivs.push(iv); sumIv += iv; }
+          const meanIv = sumIv / ivs.length;
+          let varSum = 0;
+          for (let k = 0; k < ivs.length; k++) varSum += (ivs[k] - meanIv) * (ivs[k] - meanIv);
+          _cbDueRaw[d] = (_cbGap[d] + 0.5) / Math.max(1, meanIv);
+          _cbVarRaw[d] = 1 / (1 + varSum / ivs.length);
+        } else {
+          _cbDueRaw[d] = (_cbGap[d] + 0.5) / 3.5;
+          _cbVarRaw[d] = 0.35;
+        }
+      }
+      const _cbVarN = _hNorm01(_cbVarRaw);
+      const _cbDueN = _hNorm01(_cbDueRaw);
+      const _cbPeakN = _hNorm01(Array.from({ length: 10 }, (_, d) =>
+        Math.max(
+          (_v31AiProbs[0] && _v31AiProbs[0][d]) || 0,
+          (_v31AiProbs[1] && _v31AiProbs[1][d]) || 0,
+          (_v31AiProbs[2] && _v31AiProbs[2][d]) || 0,
+          (_v31AiProbs[3] && _v31AiProbs[3][d]) || 0
+        )
+      ));
+      const _cbDpN = Array.from({ length: 10 }, (_, d) => 0.70 * _cbDueN[d] + 0.30 * _cbPeakN[d]);
+      const _cbMaxG = Math.max(1, ..._cbGap);
+      const _cbCoSum = Array.from({ length: 10 }, (_, d) => {
+        let s = 0;
+        for (let v = 0; v < 10; v++) if (v !== d) s += (mkScoreGrid[d] && mkScoreGrid[d][v]) ? mkScoreGrid[d][v] : 0;
+        return s;
+      });
+      const _cbMaxCo = Math.max(1e-9, ..._cbCoSum);
+      const _cbCold100N = _hNorm01(Array.from({ length: 10 }, (_, d) => 0.75 * (_cbGap[d] / _cbMaxG) + 0.25 * (_cbCoSum[d] / _cbMaxCo)));
+      const _cbCleanN = _hNorm01(_cbGap.map(g => g === 0 ? 0.10 : (g === 1 ? 0.95 : (g === 2 ? 1.00 : 0.50))));
+      const _cbExps = [_cbVarN, _cbDpN, _cbPeakN, _cbCold100N, _cbCleanN];
+      _cbHedgeTop2Meta = _cbExps.map(v => _hTopK(v, 2));
+      const _cbW = _hedgeSt.cb.w;
+      const _cbBlend = Array.from({ length: 10 }, (_, d) => _cbExps.reduce((acc, v, i) => acc + _cbW[i] * v[d], 0));
+      _cbBlendNorm = _hNorm01(_cbBlend);
+      const _cbFinalOrder = _hTopK(_cbBlend, 10);
+      cbList.sort((a, b) => _cbFinalOrder.indexOf(a.digit) - _cbFinalOrder.indexOf(b.digit));
     } else {
       cbList.sort((a, b) => (_v30UnionProb[b.digit] - _v30UnionProb[a.digit]) || (_v30SumProb[b.digit] - _v30SumProb[a.digit]));
     }
@@ -4410,8 +4574,63 @@
     for (const item of mkAll) {
       if (!mkList.includes(item)) mkList.push(item);
     }
-    // v35: Prioritaskan Disjoint [0,1], [2,3], [4,5] dari Top-6 AR Cold Global di Top-3 MK (6 digit unik)
-    const _v35MkSrc = (hasData && /^\d{4}$/.test(last4)) ? _v35ArColdOrder : _v30SumOrder;
+    // MK 2D v41: HedgeAI Mandiri Disjoint 3P (5 pola: Cold100, CleanGap, C70+AI30, CoHeat, Avg10)
+    const _mkGapArr = Array(10).fill(n15 + 1);
+    for (let i = 0; i < n15; i++) {
+      const rs = String(riw15[i] || "");
+      for (let d = 0; d < 10; d++) {
+        if (_mkGapArr[d] > n15 && rs.includes(String(d))) _mkGapArr[d] = i;
+      }
+    }
+    const _mkMaxGap = Math.max(1, ..._mkGapArr);
+    const _mkCoSum = Array.from({ length: 10 }, (_, d) => {
+      let s = 0;
+      for (let v = 0; v < 10; v++) if (v !== d) s += (mkScoreGrid[d] && mkScoreGrid[d][v]) ? mkScoreGrid[d][v] : 0;
+      return s;
+    });
+    const _mkMaxCo = Math.max(1e-9, ..._mkCoSum);
+    const _mkCold100N = _hNorm01(Array.from({ length: 10 }, (_, d) => 0.75 * (_mkGapArr[d] / _mkMaxGap) + 0.25 * (_mkCoSum[d] / _mkMaxCo)));
+    const _mkCleanN = _hNorm01(_mkGapArr.map(g => g === 0 ? 0.10 : (g === 1 ? 0.95 : (g === 2 ? 1.00 : 0.50))));
+    const _mkAiN = _hNorm01(_v30UnionProb.map(v => Number.isFinite(v) ? v : 0));
+    const _mkC70N = Array.from({ length: 10 }, (_, d) => 0.70 * _mkCold100N[d] + 0.30 * _mkAiN[d]);
+    const _mkT1Set = new Set(String(riw15[0] || "").split("").map(Number).filter(x => !Number.isNaN(x)));
+    const _mkT2Set = new Set(String(riw15[1] || "").split("").map(Number).filter(x => !Number.isNaN(x)));
+    const _mkT3Set = new Set(String(riw15[2] || "").split("").map(Number).filter(x => !Number.isNaN(x)));
+    const _mkT4Set = new Set(String(riw15[3] || "").split("").map(Number).filter(x => !Number.isNaN(x)));
+    const _mkT5Set = new Set(String(riw15[4] || "").split("").map(Number).filter(x => !Number.isNaN(x)));
+    const _mkNT1Grid = Array.from({ length: 10 }, () => Array(10).fill(0));
+    for (let idx = 1; idx < n15; idx++) {
+      const w = Math.pow(0.88, idx);
+      const rs = String(riw15[idx] || "");
+      const ds = [];
+      for (let d = 0; d < 10; d++) if (rs.includes(String(d))) ds.push(d);
+      for (let i = 0; i < ds.length; i++) for (let j = i + 1; j < ds.length; j++) { _mkNT1Grid[ds[i]][ds[j]] += w; _mkNT1Grid[ds[j]][ds[i]] += w; }
+    }
+    let _mkMaxNT1 = 1;
+    for (let a = 0; a < 10; a++) for (let b = a + 1; b < 10; b++) if (_mkNT1Grid[a][b] > _mkMaxNT1) _mkMaxNT1 = _mkNT1Grid[a][b];
+    const _mkCoHeatN = _hNorm01(Array.from({ length: 10 }, (_, d) => {
+      let s = 0; for (let v = 0; v < 10; v++) if (v !== d) s += _mkNT1Grid[d][v];
+      return (s / (9 * _mkMaxNT1)) * (_mkT1Set.has(d) ? 0.45 : 1.0);
+    }));
+    const _mkLag35N = _hNorm01(Array.from({ length: 10 }, (_, d) =>
+      0.25 + (_mkT3Set.has(d) ? 1.0 : 0) + (_mkT5Set.has(d) ? 0.95 : 0) + (_mkT2Set.has(d) ? 0.55 : 0) + (_mkT4Set.has(d) ? 0.45 : 0) - (_mkT1Set.has(d) ? 0.75 : 0)
+    ));
+    const _mkM1 = Array(10).fill(0);
+    for (const d of _mkT1Set) { _mkM1[(d + 9) % 10] += 1.0; _mkM1[d] -= 0.7; }
+    for (const d of _mkT2Set) _mkM1[d] += 0.65;
+    for (let d = 0; d < 10; d++) if (_mkGapArr[d] === 1 || _mkGapArr[d] === 2) _mkM1[d] += 0.45;
+    const _mkM1N = _hNorm01(_mkM1);
+    const _mkAvg10N = Array.from({ length: 10 }, (_, d) =>
+      (_mkCleanN[d] + _mkLag35N[d] + _mkCoHeatN[d] + _mkCold100N[d] + _mkC70N[d] + _mkM1N[d]) / 6
+    );
+    const _mkExps = [_mkCold100N, _mkCleanN, _mkC70N, _mkCoHeatN, _mkAvg10N];
+    const _mkDisjMeta = (vec) => { const t6 = _hTopK(vec, 6); return [[t6[0], t6[1]], [t6[2], t6[3]], [t6[4], t6[5]]]; };
+    const _mkHedgePairsMeta = hasData ? _mkExps.map(_mkDisjMeta) : null;
+    const _mkW = _hedgeSt.mk.w;
+    const _mkBlend = Array.from({ length: 10 }, (_, d) => _mkExps.reduce((acc, v, i) => acc + _mkW[i] * v[d], 0));
+    const _mkBlendNorm = _hNorm01(_mkBlend);
+    const _mkHedgeOrder = _hTopK(_mkBlend, 10);
+    const _v35MkSrc = hasData ? _mkHedgeOrder : _v30SumOrder;
     const _v30MkKeys = [
       [_v35MkSrc[0], _v35MkSrc[1]],
       [_v35MkSrc[2], _v35MkSrc[3]],
@@ -4496,8 +4715,132 @@
     for (const item of nagaAll) {
       if (!nagaList.includes(item)) nagaList.push(item);
     }
-    // v30: Prioritaskan Top-2 triple dengan Exact TripleProb (inklusi-eksklusi)
+    // Naga 3D v40: SPLIT_SAV_70A10_30G (#1 Saved 80% Cold70+AI30 + 20% GoldGap | #2 70% Avg10 + 30% GoldGap)
+    const _nagaNorm01 = (arr) => {
+      let mn = Infinity, mx = -Infinity;
+      for (let i = 0; i < arr.length; i++) {
+        if (arr[i] < mn) mn = arr[i];
+        if (arr[i] > mx) mx = arr[i];
+      }
+      const span = mx - mn;
+      return span > 1e-12 ? arr.map(v => (v - mn) / span) : arr.map(() => 0);
+    };
+    const _nagaGapArr = Array(10).fill(n15 + 1);
+    for (let i = 0; i < n15; i++) {
+      const rs = String(riw15[i] || "");
+      for (let d = 0; d < 10; d++) {
+        if (_nagaGapArr[d] > n15 && rs.includes(String(d))) _nagaGapArr[d] = i;
+      }
+    }
+    const _nagaMaxGap = Math.max(1, ..._nagaGapArr);
+    const _nSet = (idx) => {
+      const s = new Set();
+      if (idx < riw.length) {
+        const rs = String(riw[idx] || "");
+        for (let k = 0; k < rs.length; k++) {
+          const ch = rs.charCodeAt(k) - 48;
+          if (ch >= 0 && ch <= 9) s.add(ch);
+        }
+      }
+      return s;
+    };
+    const _nt1 = _nSet(0), _nt2 = _nSet(1), _nt3 = _nSet(2), _nt4 = _nSet(3), _nt5 = _nSet(4);
+    const _nInterGaps = Array.from({ length: 10 }, () => []);
+    const _nLastSeen = Array(10).fill(-1);
+    const _nFreqAll = Array(10).fill(0);
+    for (let i = 0; i < riw.length; i++) {
+      const rs = String(riw[i] || "");
+      const seen = new Set();
+      for (let k = 0; k < rs.length; k++) {
+        const ch = rs.charCodeAt(k) - 48;
+        if (ch >= 0 && ch <= 9) seen.add(ch);
+      }
+      for (const d of seen) {
+        _nFreqAll[d]++;
+        if (_nLastSeen[d] === -1) _nLastSeen[d] = i;
+        else { _nInterGaps[d].push(i - _nLastSeen[d]); _nLastSeen[d] = i; }
+      }
+    }
+    const _mkNT1 = Array.from({ length: 10 }, () => Array(10).fill(0));
+    for (let idx = 1; idx < n15; idx++) {
+      const w = Math.pow(0.88, idx);
+      const rs = String(riw15[idx] || "");
+      const ds = [];
+      for (let d = 0; d < 10; d++) if (rs.includes(String(d))) ds.push(d);
+      for (let i = 0; i < ds.length; i++) {
+        for (let j = i + 1; j < ds.length; j++) {
+          _mkNT1[ds[i]][ds[j]] += w;
+          _mkNT1[ds[j]][ds[i]] += w;
+        }
+      }
+    }
+    let _maxNT1 = 1;
+    for (let a = 0; a < 10; a++) for (let b = a + 1; b < 10; b++) if (_mkNT1[a][b] > _maxNT1) _maxNT1 = _mkNT1[a][b];
+    const _nWinLen = Math.min(riw.length, 8);
+    const _nRecentCnt = Array(10).fill(0);
+    for (let i = 0; i < _nWinLen; i++) {
+      const rs = String(riw[i] || "");
+      for (let d = 0; d < 10; d++) if (rs.includes(String(d))) _nRecentCnt[d]++;
+    }
+    const _nAvgRc = _nRecentCnt.reduce((x, y) => x + y, 0) / 10;
+    const _nGapPrior = [0.323, 0.364, 0.368, 0.336, 0.360, 0.324, 0.355];
+    const _nLocGHit = Array(8).fill(0), _nLocGTot = Array(8).fill(0);
+    for (let i = 0; i < riw.length - 1; i++) {
+      const ts = String(riw[i] || "");
+      const endJ = Math.min(riw.length, i + 16);
+      for (let d = 0; d < 10; d++) {
+        let g = endJ - (i + 1);
+        for (let j = i + 1; j < endJ; j++) {
+          if (String(riw[j] || "").includes(String(d))) { g = j - (i + 1); break; }
+        }
+        const gb = Math.min(g, 7);
+        _nLocGTot[gb]++;
+        if (ts.includes(String(d))) _nLocGHit[gb]++;
+      }
+    }
+    const _goldMap = { 0: 0.10, 1: 0.95, 2: 1.00 };
+    const _dwGold = _nagaGapArr.map(g => (g in _goldMap ? _goldMap[g] : 0.50));
+    const _dwLag35 = Array.from({ length: 10 }, (_, d) =>
+      0.25 + (_nt3.has(d) ? 1.0 : 0) + (_nt5.has(d) ? 0.95 : 0) + (_nt2.has(d) ? 0.55 : 0) + (_nt4.has(d) ? 0.45 : 0) - (_nt1.has(d) ? 0.75 : 0)
+    );
+    const _dwDef = Array.from({ length: 10 }, (_, d) => (_nAvgRc - _nRecentCnt[d]) - (_nt1.has(d) ? 1.6 : 0));
+    const _dwBayes = Array.from({ length: 10 }, (_, d) => {
+      const g = _nagaGapArr[d];
+      const gb = Math.min(g, 7);
+      const prior = g < _nGapPrior.length ? _nGapPrior[g] : (g <= 9 ? 0.338 : 0.25);
+      return (_nLocGHit[gb] + 6.0 * prior) / (_nLocGTot[gb] + 6.0);
+    });
+    const _dwBal = Array.from({ length: 10 }, (_, d) =>
+      _nt1.has(d) ? 0 : Math.min(_nagaGapArr[d], 6) / 6 + ((_nagaGapArr[d] === 1 || _nagaGapArr[d] === 2 || _nagaGapArr[d] === 4) ? 0.25 : 0)
+    );
+    const _dwVar = Array.from({ length: 10 }, (_, d) => {
+      const g = _nagaGapArr[d];
+      const ig = _nInterGaps[d];
+      let sc = 0.35 + 0.06 * Math.min(g, 5);
+      if (ig.length >= 2) {
+        const mu = ig.reduce((x, y) => x + y, 0) / ig.length;
+        const vr = ig.reduce((x, y) => x + (y - mu) * (y - mu), 0) / ig.length;
+        sc = (1 / (1 + Math.sqrt(vr))) * (0.55 + 0.45 * Math.min(g / Math.max(0.8, mu), 1.8));
+      }
+      if (_nt1.has(d)) sc *= 0.25;
+      else if (g >= 9) sc *= 0.45;
+      return sc;
+    });
+    const _nAllLen = Math.max(1, riw.length);
+    const _dwDue = Array.from({ length: 10 }, (_, d) => {
+      const ig = _nInterGaps[d];
+      const avgG = ig.length >= 1 ? ig.reduce((x, y) => x + y, 0) / ig.length : _nAllLen / Math.max(1, _nFreqAll[d] + 0.5);
+      let v = Math.min(_nagaGapArr[d] / Math.max(0.8, avgG), 3.0);
+      if (_nt1.has(d)) v *= 0.10;
+      return v;
+    });
+    const _dwM1 = Array(10).fill(0);
+    for (const d of _nt1) { _dwM1[(d + 9) % 10] += 1.0; _dwM1[d] -= 0.7; }
+    for (const d of _nt2) _dwM1[d] += 0.65;
+    for (let d = 0; d < 10; d++) if (_nagaGapArr[d] === 1 || _nagaGapArr[d] === 2 || _nagaGapArr[d] === 4) _dwM1[d] += 0.45;
+
     const _v30Tris = [];
+    const _rAi = [], _rCold = [], _rGold = [], _rLag = [], _rDef = [], _rBay = [], _rCoh = [], _rBal = [], _rVar = [], _rDue = [], _rM1 = [];
     for (let a = 0; a < 10; a++) {
       for (let b = a + 1; b < 10; b++) {
         for (let c = b + 1; c < 10; c++) {
@@ -4513,18 +4856,59 @@
             pNoBC *= Math.max(0, 1 - pb - pc);
             pNoABC *= Math.max(0, 1 - pa - pb - pc);
           }
-          const score = Math.max(0, Math.min(1, 1 - pNoA - pNoB - pNoC + pNoAB + pNoAC + pNoBC - pNoABC));
-          _v30Tris.push({ tri: [a, b, c], score });
+          const aiScore = Math.max(0, Math.min(1, 1 - pNoA - pNoB - pNoC + pNoAB + pNoAC + pNoBC - pNoABC));
+          const gapNorm = (_nagaGapArr[a] + _nagaGapArr[b] + _nagaGapArr[c]) / (3 * _nagaMaxGap);
+          const coNorm = (mkScoreGrid[a][b] + mkScoreGrid[a][c] + mkScoreGrid[b][c]) / (3 * maxChain);
+          const odd = (a % 2) + (b % 2) + (c % 2);
+          const big = (a >= 5 ? 1 : 0) + (b >= 5 ? 1 : 0) + (c >= 5 ? 1 : 0);
+          const oddOk = (odd === 1 || odd === 2);
+          const bigOk = (big === 1 || big === 2);
+          const sp = c - a;
+          const con = (b - a === 1) || (c - b === 1);
+          const t1Cnt = (_nt1.has(a) ? 1 : 0) + (_nt1.has(b) ? 1 : 0) + (_nt1.has(c) ? 1 : 0);
+          _rAi.push(aiScore);
+          _rCold.push(0.75 * gapNorm + 0.25 * coNorm);
+          _rGold.push((_dwGold[a] + _dwGold[b] + _dwGold[c]) * (oddOk ? 1.03 : 1.0));
+          _rLag.push(_dwLag35[a] + _dwLag35[b] + _dwLag35[c]);
+          _rDef.push(_dwDef[a] + _dwDef[b] + _dwDef[c] + (oddOk ? 0.15 : 0) + (bigOk ? 0.15 : 0));
+          _rBay.push(_dwBayes[a] * _dwBayes[b] * _dwBayes[c]);
+          const edgeNT1 = (_mkNT1[a][b] + _mkNT1[a][c] + _mkNT1[b][c]) / (3 * _maxNT1);
+          _rCoh.push(edgeNT1 * Math.pow(0.45, t1Cnt) * (oddOk ? 1.06 : 1.0));
+          const bMult = (oddOk ? 1.15 : 0.72) * (bigOk ? 1.15 : 0.72) * ((sp >= 4 && sp <= 8) ? 1.12 : 0.85) * (con ? 1.08 : 0.94);
+          _rBal.push(((_dwBal[a] + _dwBal[b] + _dwBal[c]) / 3) * bMult);
+          _rVar.push(_dwVar[a] + _dwVar[b] + _dwVar[c]);
+          _rDue.push(_dwDue[a] + _dwDue[b] + _dwDue[c]);
+          _rM1.push(_dwM1[a] + _dwM1[b] + _dwM1[c]);
+          _v30Tris.push({ tri: [a, b, c], score: 0 });
         }
       }
     }
-    _v30Tris.sort((x, y) => y.score - x.score);
+    const _nAi = _nagaNorm01(_rAi), _nCold = _nagaNorm01(_rCold), _nGold = _nagaNorm01(_rGold), _nBal = _nagaNorm01(_rBal);
+    const _nBaseVec = [], _nSavedVec = [], _nBlendVec = [];
+    const _ngW = _hedgeSt.naga.w;
+    for (let i = 0; i < 120; i++) {
+      const baseSc = 0.70 * _nCold[i] + 0.30 * _nAi[i];
+      const goldSc = _nGold[i];
+      const savedSc = 0.80 * baseSc + 0.20 * goldSc;
+      const blendSc = _ngW[0] * savedSc + _ngW[1] * baseSc + _ngW[2] * goldSc + _ngW[3] * _nBal[i];
+      _nBaseVec.push(baseSc);
+      _nSavedVec.push(savedSc);
+      _nBlendVec.push(blendSc);
+      _v30Tris[i].score = blendSc;
+    }
+    const _nTop2Of = (vec) => {
+      const ord = Array.from({ length: 120 }, (_, i) => i).sort((a, b) => vec[b] - vec[a]);
+      return [[..._v30Tris[ord[0]].tri], [..._v30Tris[ord[1]].tri]];
+    };
+    const _nagaHedgeTop2Meta = hasData ? [_nSavedVec, _nBaseVec, _nGold, _nBal].map(_nTop2Of) : null;
+    const _ngOrder = Array.from({ length: 120 }, (_, i) => i).sort((a, b) => _nBlendVec[b] - _nBlendVec[a]);
     const _v30NagaHead = [];
-    for (const topObj of _v30Tris.slice(0, 2)) {
-      const key = topObj.tri.join("");
+    for (const _idxChosen of [_ngOrder[0], _ngOrder[1]]) {
+      const _chosen = _v30Tris[_idxChosen];
+      const key = _chosen.tri.join("");
       const idx = nagaList.findIndex(it => Array.isArray(it.triple) && [...it.triple].sort((x, y) => x - y).join("") === key);
       if (idx !== -1) _v30NagaHead.push(nagaList.splice(idx, 1)[0]);
-      else _v30NagaHead.push({ triple: [...topObj.tri], score: topObj.score, tag: "EXACT" });
+      else _v30NagaHead.push({ triple: [..._chosen.tri], score: _chosen.score, tag: "HEDGE_AI_NAGA" });
     }
     if (_v30NagaHead.length) nagaList.unshift(..._v30NagaHead);
 
@@ -4540,7 +4924,69 @@
       }
       return { digit: x.digit, prob: x.prob * (1 + frontHits) };
     }).sort((a, b) => b.prob - a.prob);
-    const bbfsDigits = _v30UnionOrder.slice(0, bbfsLen);
+    // BBFS v41: C70_70 + AI2_30 (70% Cold70+AI30 + 30% HedgeAI 3D/4D atas [C70, C50, AI, Cold, CleanGap])
+    const _bbfsCoSum = Array.from({ length: 10 }, (_, d) => {
+      let s = 0;
+      for (let v = 0; v < 10; v++) if (v !== d) s += (mkScoreGrid[d] && mkScoreGrid[d][v]) ? mkScoreGrid[d][v] : 0;
+      return s;
+    });
+    const _bbfsMaxCo = Math.max(1e-9, ..._bbfsCoSum);
+    const _bbfsColdRaw = Array.from({ length: 10 }, (_, d) =>
+      0.75 * (_nagaGapArr[d] / _nagaMaxGap) + 0.25 * (_bbfsCoSum[d] / _bbfsMaxCo)
+    );
+    const _norm10B = (arr) => {
+      const mn = Math.min(...arr), mx = Math.max(...arr), sp = mx - mn;
+      return arr.map(v => sp > 1e-12 ? (v - mn) / sp : 0);
+    };
+    const _bbfsAiN = _norm10B(_v30UnionProb);
+    const _bbfsColdN = _norm10B(_bbfsColdRaw);
+    const _bbfsCleanN = _norm10B(_nagaGapArr.map(g => g === 0 ? 0.10 : (g === 1 ? 0.95 : (g === 2 ? 1.00 : 0.50))));
+    const _bbfsC70 = Array.from({ length: 10 }, (_, d) => 0.70 * _bbfsColdN[d] + 0.30 * _bbfsAiN[d]);
+    const _bbfsC50 = Array.from({ length: 10 }, (_, d) => 0.50 * _bbfsColdN[d] + 0.50 * _bbfsAiN[d]);
+    const _bbfsExps = [_bbfsC70, _bbfsC50, _bbfsAiN, _bbfsColdN, _bbfsCleanN];
+    const _bbfsHedgeTop6Meta = hasData ? _bbfsExps.map(v => _hTopK(v, 6)) : null;
+    const _bfW = _hedgeSt.bbfs.w;
+    const _bbfsAi2 = Array.from({ length: 10 }, (_, d) => _bbfsExps.reduce((acc, v, i) => acc + _bfW[i] * v[d], 0));
+    const _bbfsScoreVec = Array.from({ length: 10 }, (_, digit) =>
+      hasData ? (0.70 * _bbfsC70[digit] + 0.30 * _bbfsAi2[digit]) : _bbfsC70[digit]
+    );
+    const _bbfsOrderColdAi = Array.from({ length: 10 }, (_, digit) => ({ digit, score: _bbfsScoreVec[digit] }))
+      .sort((a, b) => b.score - a.score).map(x => x.digit);
+    const bbfsDigits = _bbfsOrderColdAi.slice(0, bbfsLen);
+    // Sinyal satu arah ke bawah: BBFS + Naga 40% -> CB + MK (Naga & BBFS tetap 100% utuh)
+    if (hasData && _nBlendVec.length === 120 && _v30Tris.length === 120) {
+      const _nagaDigitRaw = Array(10).fill(0);
+      for (let i = 0; i < 120; i++) {
+        const sc = _nBlendVec[i];
+        const tri = _v30Tris[i].tri;
+        _nagaDigitRaw[tri[0]] += sc;
+        _nagaDigitRaw[tri[1]] += sc;
+        _nagaDigitRaw[tri[2]] += sc;
+      }
+      const _nagaSigN = _hNorm01(_nagaDigitRaw);
+      const _bbfsSigN = _hNorm01(_bbfsScoreVec);
+      const _downSig = Array.from({ length: 10 }, (_, d) => 0.5 * (_nagaSigN[d] + _bbfsSigN[d]));
+      if (_cbBlendNorm) {
+        const _cbDown = Array.from({ length: 10 }, (_, d) => 0.60 * _cbBlendNorm[d] + 0.40 * _downSig[d]);
+        const _cbDownOrd = _hTopK(_cbDown, 10);
+        cbList.sort((a, b) => _cbDownOrd.indexOf(a.digit) - _cbDownOrd.indexOf(b.digit));
+      }
+      if (_mkBlendNorm) {
+        const _mkDown = Array.from({ length: 10 }, (_, d) => 0.60 * _mkBlendNorm[d] + 0.40 * _downSig[d]);
+        const _mkDownOrd = _hTopK(_mkDown, 10);
+        const _mkDownKeys = [
+          [_mkDownOrd[0], _mkDownOrd[1]],
+          [_mkDownOrd[2], _mkDownOrd[3]],
+          [_mkDownOrd[4], _mkDownOrd[5]]
+        ].map(pr => (pr[0] < pr[1] ? `${pr[0]}${pr[1]}` : `${pr[1]}${pr[0]}`));
+        const _mkDownHead = [];
+        for (const k of _mkDownKeys) {
+          const idx = mkList.findIndex(it => Array.isArray(it.pair) && (it.pair[0] < it.pair[1] ? `${it.pair[0]}${it.pair[1]}` : `${it.pair[1]}${it.pair[0]}`) === k);
+          if (idx !== -1) _mkDownHead.push(mkList.splice(idx, 1)[0]);
+        }
+        if (_mkDownHead.length) mkList.unshift(..._mkDownHead);
+      }
+    }
     const bbfs4dLines = [];
     for (let i = 0; i < bbfsDigits.length; i++) for (let j = 0; j < bbfsDigits.length; j++) if (j !== i)
       for (let k = 0; k < bbfsDigits.length; k++) if (k !== i && k !== j)
@@ -4630,7 +5076,7 @@
       nama, info, riw, paitoHist, hasData, last4, slotProbs, slotRankings,
       poltar8D, poltar8Weak, poltar8SlotProb, poltar8_2dTop, poltar8_3dTop, poltar8_4dTop,
       cbList, mkList, nagaList, bbfsDigits, bbfs4dLines, pairsDepan, pairsTengah, pairsBelakang,
-      core4, bb24Lines, poltar95, activePoltarLines, poltarLabel, compTops, engTopKBySlot, learningInfo: lr, poltarDigitCount: poltarN, perspective: usedPerspective, perspectiveNote, btResult, globalFlow: !!globalFlowEnabled, aiV2SlotProbs: _v31AiProbs, aiV2Feats: _v31AiFeats
+      core4, bb24Lines, poltar95, activePoltarLines, poltarLabel, compTops, engTopKBySlot, learningInfo: lr, poltarDigitCount: poltarN, perspective: usedPerspective, perspectiveNote, btResult, globalFlow: !!globalFlowEnabled, aiV2SlotProbs: _v31AiProbs, aiV2Feats: _v31AiFeats, hedge3Meta: { cbTop2: _cbHedgeTop2Meta, mkPairs: _mkHedgePairsMeta, nagaTop2: _nagaHedgeTop2Meta, bbfsTop6: _bbfsHedgeTop6Meta }
     };
   }
 
@@ -4921,7 +5367,8 @@
         : p.slotRankings.map(r => r.slice(0, 8).map(x => x.digit)),
       rawSlotRankings10: p.slotRankings.map(r => r.map(x => x.digit)),
       compTops: p.compTops || null,
-      engTopKBySlot: p.engTopKBySlot || null
+      engTopKBySlot: p.engTopKBySlot || null,
+      hedge3Meta: p.hedge3Meta || null
     };
     saveState(isManualClick);
   }
@@ -5224,10 +5671,10 @@
     if (mhPanel && mhPanel.style.display !== "none" && mhPanel.classList.contains("bh-mh-open")) renderMarketHistoryModal();
     if (typeof renderQuickClosingBar === "function") renderQuickClosingBar();
     const p8 = p.poltar8D;
-    const poltarFormatStar = `${p8[0].join("")}*${p8[1].join("")}*${p8[2].join("")}*${p8[3].join("")}`;
-    const top2dStr = p.poltar8_2dTop.map(x => x.line).join("*");
-    const top3dStr = p.poltar8_3dTop.slice(0, 60).map(x => x.line).join("*");
-    const top4dStr = p.poltar8_4dTop.slice(0, 60).map(x => x.line).join("*");
+    const poltarFormatStar = `${p8[0].join("")},${p8[1].join("")},${p8[2].join("")},${p8[3].join("")}`;
+    const top2dStr = p.poltar8_2dTop.map(x => x.line).join(",");
+    const top3dStr = p.poltar8_3dTop.slice(0, 60).map(x => x.line).join(",");
+    const top4dStr = p.poltar8_4dTop.slice(0, 60).map(x => x.line).join(",");
     const applyLineFilters = (linesArr) => {
       return linesArr.filter(item => {
         const s = String(item.line || "");
@@ -5254,12 +5701,12 @@
       top2d: top2dStr,
       top3d: top3dStr,
       top4d: top4dStr,
-      cb: `CB ${p.nama}: ${p.cbList[0].digit} / ${p.cbList[1].digit}`,
-      mk: `MK ${p.nama}: ${p.mkList.slice(0, 3).map(x => x.pair.join("")).join(" • ")}`,
-      naga: `NAGA ${p.nama}: ${p.nagaList.slice(0, 2).map(x => x.triple.join("")).join(" • ")}`,
+      cb: `${p.cbList[0].digit}*${p.cbList[1].digit}`,
+      mk: p.mkList.slice(0, 3).map(x => x.pair.join("")).join("*"),
+      naga: p.nagaList.slice(0, 2).map(x => x.triple.join("")).join("*"),
       bbfs: filteredBbfsLines.map(x => x.line).join("*"),
       bb24: filteredBb24.map(x => x.line).join("*"),
-      poltar2d: filteredPoltarLines.map(x => x.line).join("*")
+      poltar2d: filteredPoltarLines.map(x => x.line).join(",")
     };
     const pN = p.poltarDigitCount || poltarDigitCount || 8;
     const slotMeta = [
@@ -5309,7 +5756,7 @@
           <div style="font-size:11px; color:#cbd5e1; margin-top:2px;">Format Poltar (${pN}D): <b id="bh-poltar8-fmt-text" style="font-family:monospace; color:#38bdf8; font-size:13px;">${poltarFormatStar}</b></div>
         </div>
         <div style="display:flex; gap:4px; flex-wrap:wrap;">
-          <button id="btn-copy-p8-fmt" onclick="copyPredPayload('btn-copy-p8-fmt', 'poltarStar')" style="padding:5px 9px; border-radius:7px; border:none; background:#fbbf24; color:#0f172a; font-size:10px; font-weight:900; cursor:pointer;">📋 Salin AS*KOP*KEP*EKOR</button>
+          <button id="btn-copy-p8-fmt" onclick="copyPredPayload('btn-copy-p8-fmt', 'poltarStar')" style="padding:5px 9px; border-radius:7px; border:none; background:#fbbf24; color:#0f172a; font-size:10px; font-weight:900; cursor:pointer;">📋 Salin AS,KOP,KEP,EKOR</button>
           <button id="btn-copy-p8-2d" onclick="copyPredPayload('btn-copy-p8-2d', 'top2d')" style="padding:5px 8px; border-radius:7px; border:1px solid #34d399; background:#064e3b; color:#6ee7b7; font-size:10px; font-weight:800; cursor:pointer;">📋 2D (${p.poltar8_2dTop.length}L)</button>
           <button id="btn-copy-p8-3d" onclick="copyPredPayload('btn-copy-p8-3d', 'top3d')" style="padding:5px 8px; border-radius:7px; border:1px solid #38bdf8; background:#0c4a6e; color:#7dd3fc; font-size:10px; font-weight:800; cursor:pointer;">📋 Top 3D (${Math.min(60, p.poltar8_3dTop.length)}L)</button>
           <button id="btn-copy-p8-4d" onclick="copyPredPayload('btn-copy-p8-4d', 'top4d')" style="padding:5px 8px; border-radius:7px; border:1px solid #a855f7; background:#3b0764; color:#e9d5ff; font-size:10px; font-weight:800; cursor:pointer;">📋 Top 4D (${Math.min(60, p.poltar8_4dTop.length)}L)</button>
@@ -5347,7 +5794,7 @@
           <div style="font-size:10px; color:#6ee7b7; font-weight:700;">BOM 1D</div>
           <div style="font-size:28px; font-weight:900; color:#fbbf24; font-family:monospace;">${cbMain.digit}</div>
         </div>
-        <div style="font-size:12px;">Cadangan: <b style="color:#38bdf8; font-family:monospace; font-size:15px;">${cbCad.digit}</b></div>
+        <div style="font-size:12px;">Cadangan: <b style="color:#38bdf8; font-family:monospace; font-size:15px;">${cbCad.digit}</b><div style="font-size:9px; color:#6ee7b7; opacity:0.85; margin-top:2px;">HedgeAI 5P + DN40% (BBFS+Naga)</div></div>
       </div>
     `;
 
@@ -5357,7 +5804,8 @@
         <span style="font-size:12px; font-weight:900; color:#38bdf8;">🎯 MK 2D JITU</span>
         <button id="btn-copy-mk" onclick="copyPredPayload('btn-copy-mk', 'mk')" style="padding:3px 8px; border-radius:6px; border:1px solid #38bdf8; background:#0c4a6e; color:#7dd3fc; font-size:10px; font-weight:800; cursor:pointer;">📋 Salin</button>
       </div>
-      <div style="font-family:monospace; font-size:22px; font-weight:900; color:#fbbf24; margin:6px 0;">${mkStr}</div>
+      <div style="font-family:monospace; font-size:22px; font-weight:900; color:#fbbf24; margin:6px 0 2px;">${mkStr}</div>
+      <div style="font-size:9.5px; color:#fcd34d; opacity:0.88;">HedgeAI Disj 3P + DN40% (BBFS+Naga)</div>
     `;
 
     const nagaStr = p.nagaList.slice(0, 2).map(x => x.triple.join("")).join(" • ");
@@ -5366,7 +5814,8 @@
         <span style="font-size:12px; font-weight:900; color:#d8b4fe;">🐉 COLOK NAGA 3D</span>
         <button id="btn-copy-naga" onclick="copyPredPayload('btn-copy-naga', 'naga')" style="padding:3px 8px; border-radius:6px; border:1px solid #a855f7; background:#3b0764; color:#e9d5ff; font-size:10px; font-weight:800; cursor:pointer;">📋 Salin</button>
       </div>
-      <div style="font-family:monospace; font-size:22px; font-weight:900; color:#f0abfc; margin:6px 0;">${nagaStr}</div>
+      <div style="font-family:monospace; font-size:22px; font-weight:900; color:#f0abfc; margin:6px 0 2px;">${nagaStr}</div>
+      <div style="font-size:9.5px; color:#c4b5fd; opacity:0.9;">HedgeAI Mandiri (4 Pola)</div>
     `;
 
     const bbfsStr = p.bbfsDigits.join(""), bbfsStar = filteredBbfsLines.map(x => x.line).join("*");
@@ -5375,7 +5824,8 @@
         <span style="font-size:12px; font-weight:900; color:#fbbf24;">💎 4D BBFS</span>
         <button id="btn-copy-bbfs" onclick="copyPredPayload('btn-copy-bbfs', 'bbfs')" style="padding:3px 8px; border-radius:6px; border:1px solid #f59e0b; background:#78350f; color:#fde047; font-size:10px; font-weight:800; cursor:pointer;">📋 Salin 4D (${filteredBbfsLines.length})</button>
       </div>
-      <div style="font-family:monospace; font-size:22px; font-weight:900; color:#fbbf24; letter-spacing:3px; margin:4px 0;">${bbfsStr}</div>
+      <div style="font-family:monospace; font-size:22px; font-weight:900; color:#fbbf24; letter-spacing:3px; margin:4px 0 2px;">${bbfsStr}</div>
+      <div style="font-size:9.5px; color:#fcd34d; opacity:0.88;">70% C70+AI30 + 30% HedgeAI</div>
       <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap; margin-top:6px;">
         ${[4, 5, 6, 7].map(n => `<button onclick="setBbfsLen(${n})" style="padding:3px 7px; border-radius:5px; border:1px solid #f59e0b; background:${bbfsLen === n ? "#f59e0b" : "#0f172a"}; color:${bbfsLen === n ? "#0f172a" : "#fde047"}; font-size:10px; font-weight:800; cursor:pointer;">${n}D</button>`).join("")}
         <button onclick="toggleNormalCurve()" style="padding:3px 8px; border-radius:5px; border:1px solid #38bdf8; background:${normalCurveOn ? "#0284c7" : "#0f172a"}; color:#fff; font-size:10px; font-weight:800; cursor:pointer;">Kurva: ${normalCurveOn ? "ON" : "OFF"}</button>
@@ -6804,7 +7254,35 @@
       return;
     }
 
-    // 2) Khusus APK Capacitor: coba Web Share API; jika gagal/ditolak jangan ditelan, buka dialog Salin
+    // 2) Khusus APK Capacitor: prioritaskan plugin Filesystem (+ Share) jika tersedia
+    const capPlugins = (window.Capacitor && window.Capacitor.Plugins) ? window.Capacitor.Plugins : null;
+    const capFs = capPlugins && capPlugins.Filesystem;
+    const capShare = capPlugins && capPlugins.Share;
+    if (capFs && typeof capFs.writeFile === "function") {
+      const _tryWrite = (dirName) => capFs.writeFile({
+        path: fileName,
+        data: String(content),
+        directory: dirName,
+        encoding: "utf8",
+        recursive: true
+      });
+      _tryWrite("DOCUMENTS")
+        .catch(() => _tryWrite("CACHE"))
+        .then(res => {
+          const savedUri = res && res.uri ? res.uri : "";
+          showMiniToast(`${toastIcon} Tersimpan: ${fileName}`, "ok");
+          if (savedUri && capShare && typeof capShare.share === "function") {
+            return capShare.share({ title: fileName, text: `${title || fileName} (${summaryLabel || ""})`, url: savedUri, dialogTitle: title || fileName })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {
+          bhOpenExportDialog(content, fileName, mimeType, title, summaryLabel, toastIcon);
+        });
+      return;
+    }
+
+    // 2b) Fallback APK tanpa plugin Filesystem: coba Web Share API; jika gagal/ditolak buka dialog Salin
     if (navigator && typeof navigator.share === "function") {
       try {
         const blob = new Blob([content], { type: mimeType });
@@ -7738,29 +8216,60 @@
       ${(() => {
         if (!total) return "";
         const dayNames = ["Minggu","Senin","Selasa","Rabu","Kamis","Jumat","Sabtu"];
-        const dayStat = {}, slotStat = { "Dini Hari (00-05)": {h:0,t:0}, "Pagi (06-11)": {h:0,t:0}, "Siang (12-17)": {h:0,t:0}, "Malam (18-23)": {h:0,t:0} };
+        const _newStat = () => ({ h: 0, t: 0, sec: { p4d: 0, p3d: 0, p2d: 0, bbfs: 0, naga: 0, mk: 0, cb: 0 } });
+        const _secMeta = [
+          ["p4d", "Poltar 4D", "#fbbf24"],
+          ["p3d", "Poltar 3D", "#38bdf8"],
+          ["p2d", "Poltar 2D", "#34d399"],
+          ["bbfs", "BBFS 4D", "#fbbf24"],
+          ["naga", "Naga 3D", "#d8b4fe"],
+          ["mk", "MK 2D", "#38bdf8"],
+          ["cb", "CB 1D", "#34d399"]
+        ];
+        const _topSecHtml = (st) => {
+          if (!st || !st.t) return "";
+          let best = null;
+          for (const [k, label, color] of _secMeta) {
+            const cnt = st.sec[k] || 0;
+            if (cnt <= 0) continue;
+            if (!best || cnt > best.cnt) best = { label, color, cnt, pct: Math.round((cnt / st.t) * 100) };
+          }
+          return best ? ` — Unggul: <b style="color:${best.color};">${best.label}</b> (${best.pct}%)` : "";
+        };
+        const _addSec = (st, ev) => {
+          if (ev.poltar8_4dHit) st.sec.p4d++;
+          if (ev.poltar8_3dHit) st.sec.p3d++;
+          if (ev.poltar8_2dHit) st.sec.p2d++;
+          if (ev.bbfs4dHit) st.sec.bbfs++;
+          if (typeof isNagaHitLog === "function" ? isNagaHitLog(ev) : ev.nagaHit) st.sec.naga++;
+          if (typeof isMkHitLog === "function" ? isMkHitLog(ev) : ev.mkHit) st.sec.mk++;
+          if (ev.cbHit) st.sec.cb++;
+        };
+        const dayStat = {}, slotStat = { "Dini Hari (00-05)": _newStat(), "Pagi (06-11)": _newStat(), "Siang (12-17)": _newStat(), "Malam (18-23)": _newStat() };
         logs.forEach(ev => {
           const isHit = Boolean(ev.poltar8_2dHit || ev.bbfs4dHit || ev.cbHit);
           const dm = String(ev.tanggal || "").match(/^(\d{2})-(\d{2})-(\d{4})$/);
           if (dm) {
             const dt = new Date(parseInt(dm[3],10), parseInt(dm[2],10)-1, parseInt(dm[1],10));
             const dn = dayNames[dt.getDay()];
-            if (!dayStat[dn]) dayStat[dn] = { h: 0, t: 0 };
+            if (!dayStat[dn]) dayStat[dn] = _newStat();
             dayStat[dn].t++; if (isHit) dayStat[dn].h++;
+            _addSec(dayStat[dn], ev);
           }
           const hm = String(ev.pukul || "").match(/^(\d{1,2}):/);
           if (hm) {
             const hr = parseInt(hm[1], 10);
             const bucket = hr < 6 ? "Dini Hari (00-05)" : (hr < 12 ? "Pagi (06-11)" : (hr < 18 ? "Siang (12-17)" : "Malam (18-23)"));
             slotStat[bucket].t++; if (isHit) slotStat[bucket].h++;
+            _addSec(slotStat[bucket], ev);
           }
         });
         const bestDay = Object.entries(dayStat).sort((a,b) => (b[1].h/b[1].t) - (a[1].h/a[1].t) || b[1].h - a[1].h)[0];
         const bestSlot = Object.entries(slotStat).filter(([,v]) => v.t > 0).sort((a,b) => (b[1].h/b[1].t) - (a[1].h/a[1].t) || b[1].h - a[1].h)[0];
         if (!bestDay && !bestSlot) return "";
-        return `<div style="margin-top:6px; padding-top:6px; border-top:1px solid rgba(148,163,184,0.14); display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size:10px; color:#cbd5e1;">
-          ${bestDay ? `<span>📅 Hari Gacor: <b style="color:#34d399;">${bestDay[0]}</b> (${((bestDay[1].h/bestDay[1].t)*100).toFixed(0)}% • ${bestDay[1].h}/${bestDay[1].t})</span>` : ""}
-          ${bestSlot ? `<span>🕒 Jam Gacor: <b style="color:#38bdf8;">${bestSlot[0]}</b> (${((bestSlot[1].h/bestSlot[1].t)*100).toFixed(0)}% • ${bestSlot[1].h}/${bestSlot[1].t})</span>` : ""}
+        return `<div style="margin-top:6px; padding-top:6px; border-top:1px solid rgba(148,163,184,0.14); display:flex; flex-direction:column; gap:3px; font-size:10px; color:#cbd5e1;">
+          ${bestDay ? `<span>📅 Hari Gacor: <b style="color:#34d399;">${bestDay[0]}</b> (${((bestDay[1].h/bestDay[1].t)*100).toFixed(0)}% • ${bestDay[1].h}/${bestDay[1].t})${_topSecHtml(bestDay[1])}</span>` : ""}
+          ${bestSlot ? `<span>🕒 Jam Gacor: <b style="color:#38bdf8;">${bestSlot[0]}</b> (${((bestSlot[1].h/bestSlot[1].t)*100).toFixed(0)}% • ${bestSlot[1].h}/${bestSlot[1].t})${_topSecHtml(bestSlot[1])}</span>` : ""}
         </div>`;
       })()}
     `;
@@ -7801,9 +8310,20 @@
         </div>
         <div style="display:flex; justify-content:space-between; align-items:center; gap:4px; flex-wrap:wrap;">
           <div style="display:flex; gap:4px; flex-wrap:wrap;">
-            ${badge("CB 1D", ev.cbHit, `${ev.cbMain}/${ev.cbBackup}`)}
-            ${badge("MK 2D", isMkHitLog(ev), ev.mkTopStr || "-")}
-            ${badge("Naga 3D", isNagaHitLog(ev), ev.nagaTopStr || "-")}
+            ${(() => {
+              const _hRSet = new Set(String(ev.hasil || "").replace(/\D/g, "").split(""));
+              const _clrDigs = (tok) => (tok === null || tok === undefined ? "" : String(tok)).split("").map(ch =>
+                /\d/.test(ch)
+                  ? (_hRSet.has(ch)
+                      ? `<span style="color:#4ade80; font-weight:900;">${ch}</span>`
+                      : `<span style="color:#cbd5e1; opacity:0.85;">${ch}</span>`)
+                  : ch
+              ).join("");
+              const _cbVal = `${_clrDigs(ev.cbMain)}/${_clrDigs(ev.cbBackup)}`;
+              const _mkVal = ev.mkTopStr ? String(ev.mkTopStr).split("•").map(s => _clrDigs(s.trim())).join(" • ") : "-";
+              const _ngVal = ev.nagaTopStr ? String(ev.nagaTopStr).split("•").map(s => _clrDigs(s.trim())).join(" • ") : "-";
+              return `${badge("CB 1D", ev.cbHit, _cbVal)}${badge("MK 2D", isMkHitLog(ev), _mkVal)}${badge("Naga 3D", isNagaHitLog(ev), _ngVal)}`;
+            })()}
             ${(() => {
               const _bStr = String(ev.bbfsDigits || "");
               const _rRaw = String(ev.hasil || "").replace(/\D/g, "");
@@ -8010,7 +8530,7 @@
       bhNotify("Untuk menginstal sebagai aplikasi penuh, buka lewat URL HTTPS lalu ketuk menu Chrome (⋮) > Instal aplikasi.");
     }
   };
-  if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+  if ("serviceWorker" in navigator && window.self === window.top && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
     window.addEventListener("load", function() {
       navigator.serviceWorker.register("./sw.js").then(async function(reg) {
         if ("periodicSync" in reg) {
@@ -8319,10 +8839,10 @@
         sec("⚙️", "RUMUS MESIN AKTIF", "#7dd3fc", [
           ["Poltar 8D", "4-Fitur Baru + Fitur AJ"],
           ["Poltar 6D/5D/4D", "Lock + Acak Stabil"],
-          ["CB 1D", "AR Cold Global"],
-          ["MK 2D", "AR Cold Disjoint 3P"],
-          ["Naga 3D", "Exact Triple + AI v2"],
-          ["BBFS 6D", "Top-6 unionProb"]
+          ["CB 1D", "HedgeAI 5P + DN40% (BBFS+Naga)"],
+          ["MK 2D", "HedgeAI Disj 3P + DN40% (BBFS+Naga)"],
+          ["Naga 3D", "HedgeAI Mandiri (4 Pola)"],
+          ["BBFS 6D", "70% C70+AI30 + 30% HedgeAI"]
         ]),
         sec("📈", "STATISTIK BELAJAR (LIVE)", "#fbbf24", [
           ["Mode", d.modeLabel],
@@ -8354,10 +8874,10 @@
         "Storage: v12_v2 (Terisolasi dari v11 & v10)",
         "Poltar 8D: 4-Fitur Baru + Fitur AJ",
         "Poltar 6D/5D/4D: Lock + Acak Stabil",
-        "CB 1D: AR Cold Global",
-        "MK 2D: AR Cold Disjoint 3P",
-        "Naga 3D: Exact Triple + AI v2",
-        "BBFS 6D: Top-6 unionProb",
+        "CB 1D: HedgeAI 5P + DN40% (BBFS+Naga)",
+        "MK 2D: HedgeAI Disj 3P + DN40% (BBFS+Naga)",
+        "Naga 3D: HedgeAI Mandiri (4 Pola)",
+        "BBFS 6D: 70% C70+AI30 + 30% HedgeAI",
         `Mode: ${d.modeLabel}`,
         `Eval AI v2: ${d.aiEval} | Eval AJ 8D: ${d.ajEval}`,
         `twinMiss: ${d.twinStr}`,
