@@ -709,7 +709,7 @@
   <div style="background:#0f172a; border:1.5px solid #38bdf8; border-radius:14px; max-width:380px; width:100%; padding:14px; box-shadow:0 20px 50px rgba(0,0,0,0.8); color:#f8fafc; font-family:inherit;">
     <div id="bh-dlg-title" style="font-size:13px; font-weight:900; color:#38bdf8; margin-bottom:6px;">ℹ️ Informasi</div>
     <div id="bh-dlg-msg" style="font-size:12px; color:#e2e8f0; line-height:1.45; margin-bottom:10px; white-space:pre-wrap; word-break:break-word;"></div>
-    <textarea id="bh-dlg-copybox" readonly rows="3" style="display:none; width:100%; box-sizing:border-box; background:#1e293b; color:#fbbf24; border:1px solid #475569; border-radius:8px; padding:7px; font-family:monospace; font-size:11px; margin-bottom:10px;"></textarea>
+    <textarea id="bh-dlg-copybox" readonly rows="3" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" style="display:none; width:100%; box-sizing:border-box; background:#1e293b; color:#fbbf24; border:1px solid #475569; border-radius:8px; padding:7px; font-family:monospace; font-size:11px; margin-bottom:10px;"></textarea>
     <div style="display:flex; gap:8px; justify-content:flex-end;">
       <button id="bh-dlg-cancel" style="display:none; padding:7px 12px; border-radius:8px; border:1px solid #475569; background:#1e293b; color:#cbd5e1; font-size:11px; font-weight:800; cursor:pointer;">Batal</button>
       <button id="bh-dlg-ok" style="padding:7px 14px; border-radius:8px; border:none; background:#0284c7; color:#fff; font-size:11px; font-weight:900; cursor:pointer;">OK</button>
@@ -5291,11 +5291,17 @@
     const coldKep3 = new Set(slotRankings[2].slice(-3).map(x => x.digit));
     const coldEko3 = new Set(slotRankings[3].slice(-3).map(x => x.digit));
 
+    // Probabilitas 2D sinkron dengan mesin aktif (8D atau Grand Blend 6D/5D/4D)
+    const _pairProbs = orderedRankings.map(r => {
+      const arr = Array(10).fill(1e-6);
+      r.forEach(x => { arr[x.digit] = Number.isFinite(x.prob) ? Math.max(1e-6, x.prob) : 1e-6; });
+      return arr;
+    });
     function build2dPairs(slotA, slotB, isBelakang = false) {
       const pairs = [];
       for (let a = 0; a < 10; a++) for (let b = 0; b < 10; b++) {
         const lineStr = `${a}${b}`;
-        let sc = slotProbs[slotA][a] * slotProbs[slotB][b];
+        let sc = _pairProbs[slotA][a] * _pairProbs[slotB][b];
         if (isBelakang) {
           sc *= accBoost.poltar;
           if (coldKep3.has(a) && coldEko3.has(b)) sc *= 1.32;
@@ -5348,7 +5354,7 @@
       poltarLabel = `Mode Bom 2D Ringkas (12 Line Terkuat)`;
     } else if (poltarMode !== "95") {
       const dim = parseInt(poltarMode, 10) === 49 ? 7 : (parseInt(poltarMode, 10) === 36 ? 6 : 5);
-      const kSet = slotRankings[2].map(x => x.digit).slice(0, dim), eSet = slotRankings[3].map(x => x.digit).slice(0, dim);
+      const kSet = orderedRankings[2].map(x => x.digit).slice(0, dim), eSet = orderedRankings[3].map(x => x.digit).slice(0, dim);
       activePoltarLines = pairsBelakang.filter(x => kSet.includes(x.k) && eSet.includes(x.e));
       poltarLabel = `Mode Hemat ${dim}×${dim} (${activePoltarLines.length} Line)`;
     }
@@ -5389,6 +5395,7 @@
       bhPromptCopy("Salin manual teks Poltar berikut:", str);
       return;
     }
+    showBackupFloatToast(`✅ ${String(doneLabel || "Tersalin!").replace(/^[✓✅]\s*/, "")}`, 2000, "ok");
     const btn = document.getElementById(btnId);
     if (btn) {
       if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
@@ -5462,7 +5469,7 @@
     renderAlienView();
   };
   window.toggleNormalCurve = function() { normalCurveOn = !normalCurveOn; renderAlienView(); };
-  window.setPoltarMode = function(m) { poltarMode = m; renderAlienView(); };
+  window.setPoltarMode = function(m) { poltarMode = m; renderAlienView(); showBackupFloatToast(`🎯 Filter Line: ${m === "95" ? "95 Line" : (m === "12" ? "Bom 12" : m + " Line")}`, 2000, "info"); };
   window.toggleGlobalFlow = function() {
     if (isEngineLocked()) {
       return showMiniToast("🔒 Buka kunci dulu untuk ubah Global", "warn");
@@ -5497,6 +5504,12 @@
     }
     poltarDigitCount = [8, 6, 5, 4].includes(n) ? n : 8;
     saveUiState();
+    if (typeof activeAlienMarket === "string" && activeAlienMarket) {
+      const _mp = computeAlienPrediction(activeAlienMarket);
+      if (_mp && _mp.hasData) {
+        persistPredictionSnapshot(_mp, true, true);
+      }
+    }
     renderAlienView();
     showMiniToast(`🎯 Mode Poltar: ${poltarDigitCount}D`, "ok");
   };
@@ -5614,8 +5627,10 @@
     const existing = db.saved_preds[keyMkt];
 
     const _reuseWinMs = 30 * 60 * 1000;
+    const _targetModeN = Number(p.poltarDigitCount) || poltarDigitCount || 8;
+    const _modeChanged = Boolean(existing && (Number(existing.poltarDigitCount) || 8) !== _targetModeN);
     const _inReuseWin = Boolean(existing && existing.lastEvalTs && (Date.now() - Number(existing.lastEvalTs)) <= _reuseWinMs);
-    if (_inReuseWin && !isManualClick) return;
+    if (_inReuseWin && !isManualClick && !_modeChanged) return;
     if (existing && !existing.evaluatedFor && !isManualClick && !allowOverwrite) return;
     if (!isManualClick && !allowOverwrite && existing && existing.evaluatedFor === p.last4) return;
 
@@ -5671,8 +5686,7 @@
   window.saveCurrentPredictionSnapshot = function() {
     if (!lastComputedPred || !lastComputedPred.hasData) return bhNotify("Belum ada data result pada pasaran ini.");
     persistPredictionSnapshot(lastComputedPred, true, true);
-    const btn = document.getElementById("btn-save-pred");
-    if (btn) { btn.textContent = "🔒 Terkunci!"; btn.style.background = "#059669"; }
+    showBackupFloatToast("🔒 Prediksi terkunci!", 2000, "ok");
   };
 
   window.renderMarketHistoryModal = function() {
@@ -7514,6 +7528,11 @@
 
   function bhCopyTextFallback(textVal, cBox) {
     return new Promise((resolve) => {
+      const safeStr = String(textVal || "");
+      if (safeStr.length > 220000) {
+        resolve(false);
+        return;
+      }
       if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
         navigator.clipboard.writeText(textVal).then(() => resolve(true)).catch(() => {
           try {
@@ -7538,6 +7557,74 @@
     });
   }
 
+  let _bhFloatToastTimer = 0;
+  function showBackupFloatToast(msg, durationMs = 2000, tone = "ok") {
+    try {
+      const el = document.getElementById("bh-backup-float-toast");
+      if (!el) return;
+      clearTimeout(_bhFloatToastTimer);
+      if (tone === "warn") {
+        el.style.background = "rgba(120,53,15,0.97)";
+        el.style.borderColor = "#fbbf24";
+        el.style.color = "#fef3c7";
+      } else if (tone === "info") {
+        el.style.background = "rgba(12,74,110,0.97)";
+        el.style.borderColor = "#38bdf8";
+        el.style.color = "#e0f2fe";
+      } else if (tone === "neutral") {
+        el.style.background = "rgba(30,41,59,0.97)";
+        el.style.borderColor = "#94a3b8";
+        el.style.color = "#f1f5f9";
+      } else {
+        el.style.background = "rgba(6,78,59,0.97)";
+        el.style.borderColor = "#34d399";
+        el.style.color = "#ecfdf5";
+      }
+      el.textContent = String(msg || "");
+      el.style.opacity = "1";
+      el.style.transform = "translateX(-50%) translateY(0)";
+      _bhFloatToastTimer = setTimeout(() => {
+        try {
+          el.style.opacity = "0";
+          el.style.transform = "translateX(-50%) translateY(12px)";
+        } catch (_) {}
+      }, Math.max(500, Number(durationMs) || 2000));
+    } catch (_) {}
+  }
+
+  function bhTriggerBlobDownload(content, fileName, mimeType) {
+    let ok = false;
+    try {
+      const blob = new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fileName;
+      a.rel = "noopener";
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      ok = true;
+      setTimeout(() => {
+        try { if (a.parentNode) a.parentNode.removeChild(a); } catch (_) {}
+        try { URL.revokeObjectURL(url); } catch (_) {}
+      }, 6000);
+    } catch (_) {}
+    if (!ok && String(content || "").length <= 1500000) {
+      try {
+        const a = document.createElement("a");
+        a.href = `data:${mimeType};charset=utf-8,${encodeURIComponent(content)}`;
+        a.download = fileName;
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        ok = true;
+        setTimeout(() => { try { if (a.parentNode) a.parentNode.removeChild(a); } catch (_) {} }, 1500);
+      } catch (_) {}
+    }
+    return ok;
+  }
+
   function bhOpenExportDialog(content, fileName, mimeType, title, summaryLabel, toastIcon) {
     const dlg = document.getElementById("bh-inline-dialog");
     const tEl = document.getElementById("bh-dlg-title");
@@ -7546,11 +7633,40 @@
     const btnCancel = document.getElementById("bh-dlg-cancel");
     const btnOk = document.getElementById("bh-dlg-ok");
     if (!dlg || !mEl || !btnOk) return;
+    const str = String(content || "");
+    const tooLargeForBox = str.length > 180000;
     tEl.textContent = title;
-    mEl.textContent = `${fileName} (${summaryLabel}) diproses.\n• Browser/PWA: cek folder Unduhan.\n• APK/WebView: tekan 📋 Salin atau bagikan teks di bawah.`;
+    if (tooLargeForBox) {
+      mEl.textContent = `${fileName} (${summaryLabel}) terlalu besar untuk kotak teks Android (dicegah agar aplikasi tidak crash).
+• Tekan tombol Unduh File di bawah, atau gunakan Bagikan/Browser.`;
+      if (cBox) {
+        cBox.style.display = "none";
+        cBox.value = "";
+      }
+      if (btnCancel) {
+        btnCancel.style.display = "inline-block";
+        btnCancel.textContent = "Tutup";
+        btnCancel.onclick = () => { dlg.style.display = "none"; };
+      }
+      btnOk.textContent = "⬇️ Unduh File";
+      btnOk.onclick = () => {
+        const started = bhTriggerBlobDownload(str, fileName, mimeType);
+        if (started) {
+          showMiniToast(`✅ Mengunduh ${fileName}...`, "ok");
+          dlg.style.display = "none";
+        } else {
+          showMiniToast("⚠️ Gagal mengunduh file di perangkat ini", "warn");
+        }
+      };
+      dlg.style.display = "flex";
+      return;
+    }
+    mEl.textContent = `${fileName} (${summaryLabel}) siap.
+• Browser/PWA: cek folder Unduhan.
+• APK/WebView: tekan 📋 Salin di bawah.`;
     if (cBox) {
       cBox.style.display = "block";
-      cBox.value = content;
+      cBox.value = str;
     }
     if (btnCancel) {
       btnCancel.style.display = "inline-block";
@@ -7559,105 +7675,82 @@
     }
     btnOk.textContent = "📋 Salin";
     btnOk.onclick = () => {
-      bhCopyTextFallback(content, cBox).then((ok) => {
+      bhCopyTextFallback(str, cBox).then((ok) => {
         if (ok) showMiniToast(`${toastIcon} Teks berhasil disalin`, "ok");
-        else showMiniToast("⚠️ Pilih manual lalu salin dari kotak", "warn");
+        else showMiniToast("⚠️ Gunakan Unduh File (teks terlalu besar)", "warn");
       });
     };
     dlg.style.display = "flex";
   }
 
   function bhSmartExportFile(content, fileName, mimeType, title, summaryLabel, toastIcon) {
+    const str = String(content || "");
     const isCap = !!(window.Capacitor && typeof window.Capacitor.isNativePlatform === "function" && window.Capacitor.isNativePlatform());
-    let downloadStarted = false;
 
-    // 1) Selalu jalankan unduhan langsung <a download> via Blob terlebih dulu (tidak diblokir navigator.share)
+    // 1) Browser / PWA: unduh langsung <a download> via Blob
     if (!isCap) {
-      try {
-        const blob = new Blob([content], { type: mimeType });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = fileName;
-        a.rel = "noopener";
-        a.style.display = "none";
-        document.body.appendChild(a);
-        a.click();
-        downloadStarted = true;
-        setTimeout(() => {
-          try { if (a.parentNode) a.parentNode.removeChild(a); } catch (_) {}
-          try { URL.revokeObjectURL(url); } catch (_) {}
-        }, 5000);
-      } catch (_) {}
-
-      // Fallback data URI jika Blob diblokir browser Android
-      if (!downloadStarted) {
-        try {
-          const a = document.createElement("a");
-          a.href = `data:${mimeType};charset=utf-8,${encodeURIComponent(content)}`;
-          a.download = fileName;
-          a.style.display = "none";
-          document.body.appendChild(a);
-          a.click();
-          downloadStarted = true;
-          setTimeout(() => { try { if (a.parentNode) a.parentNode.removeChild(a); } catch (_) {} }, 1500);
-        } catch (_) {}
-      }
-
+      const downloadStarted = bhTriggerBlobDownload(str, fileName, mimeType);
       if (downloadStarted) {
-        showMiniToast(`${toastIcon} Mengunduh ${fileName}...`, "ok");
+        showMiniToast(`${toastIcon} ${String(title || "File").replace(/^[^A-Za-z0-9]+\s*/, "")} diunduh (${summaryLabel})`, "ok");
+        if (str.length > 180000) return; // Hindari crash WebView dari textarea raksasa
       }
-      bhOpenExportDialog(content, fileName, mimeType, title, summaryLabel, toastIcon);
+      bhOpenExportDialog(str, fileName, mimeType, title, summaryLabel, toastIcon);
       return;
     }
 
-    // 2) Khusus APK Capacitor: prioritaskan plugin Filesystem (+ Share) jika tersedia
+    // 2) APK Capacitor: coba plugin Filesystem berurutan (Download -> Documents -> Data -> Cache)
     const capPlugins = (window.Capacitor && window.Capacitor.Plugins) ? window.Capacitor.Plugins : null;
     const capFs = capPlugins && capPlugins.Filesystem;
     const capShare = capPlugins && capPlugins.Share;
     if (capFs && typeof capFs.writeFile === "function") {
       const _tryWrite = (dirName, relPath, label) => capFs.writeFile({
         path: relPath,
-        data: String(content),
+        data: str,
         directory: dirName,
         encoding: "utf8",
         recursive: true
       }).then(res => ({ res, label, relPath }));
       _tryWrite("EXTERNAL_STORAGE", `Download/${fileName}`, "Folder Download")
         .catch(() => _tryWrite("DOCUMENTS", fileName, "Folder Documents"))
+        .catch(() => _tryWrite("DATA", fileName, "Data Aplikasi"))
         .catch(() => _tryWrite("CACHE", fileName, "Cache Aplikasi"))
         .then(({ res, label, relPath }) => {
           const savedUri = res && res.uri ? res.uri : "";
-          showMiniToast(`${toastIcon} Tersimpan di ${label}`, "ok");
-          if (label === "Cache Aplikasi" && savedUri && capShare && typeof capShare.share === "function") {
-            return capShare.share({ title: fileName, text: `${title || fileName} (${summaryLabel || ""})`, url: savedUri, dialogTitle: title || fileName })
-              .catch(() => bhOpenExportDialog(content, fileName, mimeType, title, summaryLabel, toastIcon));
-          }
-          if (typeof bhNotify === "function") {
-            bhNotify(`${toastIcon} Backup berhasil disimpan!\nLokasi: ${label} → ${relPath}`);
-          }
+          showMiniToast(`${toastIcon} ${String(title || "File").replace(/^[^A-Za-z0-9]+\s*/, "")} tersimpan di ${label}`, "ok");
           if (savedUri && capShare && typeof capShare.share === "function") {
-            return capShare.share({ title: fileName, text: `${title || fileName} (${summaryLabel || ""})`, url: savedUri, dialogTitle: title || fileName })
-              .catch(() => {});
+            return capShare.share({
+              title: fileName,
+              text: `${title || fileName} (${summaryLabel || ""})`,
+              url: savedUri,
+              dialogTitle: title || fileName
+            }).catch(() => {});
           }
         })
         .catch(() => {
-          bhOpenExportDialog(content, fileName, mimeType, title, summaryLabel, toastIcon);
+          if (!bhTriggerBlobDownload(str, fileName, mimeType)) {
+            bhOpenExportDialog(str, fileName, mimeType, title, summaryLabel, toastIcon);
+          } else {
+            showMiniToast(`${toastIcon} ${String(title || "File").replace(/^[^A-Za-z0-9]+\s*/, "")} diunduh (${summaryLabel})`, "ok");
+          }
         });
       return;
     }
 
-    // 2b) Fallback APK tanpa plugin Filesystem: coba Web Share API; jika gagal/ditolak buka dialog Salin
+    // 2b) Fallback APK tanpa plugin Filesystem: Web Share API file
     if (navigator && typeof navigator.share === "function") {
       try {
-        const blob = new Blob([content], { type: mimeType });
+        const blob = new Blob([str], { type: mimeType });
         if (typeof File === "function" && typeof navigator.canShare === "function") {
           const shareFile = new File([blob], fileName, { type: mimeType });
           if (navigator.canShare({ files: [shareFile] })) {
             navigator.share({ files: [shareFile], title: fileName })
-              .then(() => showMiniToast(`${toastIcon} ${fileName} dibagikan`, "ok"))
+              .then(() => {
+                showMiniToast(`${toastIcon} ${String(title || "File").replace(/^[^A-Za-z0-9]+\s*/, "")} dibagikan`, "ok");
+              })
               .catch(() => {
-                bhOpenExportDialog(content, fileName, mimeType, title, summaryLabel, toastIcon);
+                if (!bhTriggerBlobDownload(str, fileName, mimeType)) {
+                  bhOpenExportDialog(str, fileName, mimeType, title, summaryLabel, toastIcon);
+                }
               });
             return;
           }
@@ -7665,13 +7758,18 @@
       } catch (_) {}
     }
 
-    // 3) Fallback terakhir APK: buka dialog salin teks satu klik
-    bhOpenExportDialog(content, fileName, mimeType, title, summaryLabel, toastIcon);
+    // 3) Fallback aman terakhir APK: unduh Blob tanpa memaksakan JSON raksasa ke textarea
+    const blobOk = bhTriggerBlobDownload(str, fileName, mimeType);
+    if (blobOk) {
+      showMiniToast(`${toastIcon} ${String(title || "File").replace(/^[^A-Za-z0-9]+\s*/, "")} diunduh (${summaryLabel})`, "ok");
+      if (str.length > 180000) return;
+    }
+    bhOpenExportDialog(str, fileName, mimeType, title, summaryLabel, toastIcon);
   }
 
   window.exportFullDbJson = function() {
     try {
-      const jsonStr = JSON.stringify(db, null, 2);
+      const jsonStr = JSON.stringify(db);
       const fileName = `Backup_Mesin_Alien_V2_${getTglHariPkl().tgl}.json`;
       const kb = (jsonStr.length / 1024).toFixed(1) + " KB";
       bhSmartExportFile(jsonStr, fileName, "application/json", "💾 Backup JSON", kb, "💾");
@@ -8520,10 +8618,10 @@
 
   window.downloadRekapCsv = function() {
     try {
-      if (!db.rekap_harian.length) return bhNotify("Belum ada data rekap.");
+      if (!db.rekap_harian.length) return showBackupFloatToast("⚠️ Belum ada data rekap untuk CSV", 2000, "warn");
       const lines = ["Tanggal,Hari,Pukul_WIB,Pasaran,Result,Sumber", ...db.rekap_harian.map(r => `"${r.tanggal}","${r.hari}","${r.pukul}","${r.pasaran}","${r.result}","${r.sumber || "Live"}"`)];
       const csvStr = lines.join("\n");
-      const fileName = `Rekap_24J_v11_${getTglHariPkl().tgl}.csv`;
+      const fileName = `Rekap_24J_V2_${getTglHariPkl().tgl}.csv`;
       const label = `${db.rekap_harian.length} baris`;
       bhSmartExportFile(csvStr, fileName, "text/csv;charset=utf-8", "📥 Export CSV", label, "📥");
     } catch (e) {
@@ -8990,6 +9088,57 @@
       uiSaveTimer = setTimeout(saveUiState, 250);
     }, { passive: true });
   }
+  // Auto-prune aman: pangkas log tampilan > 10 hari, jaga riwayat AI tetap utuh (maks 50 result/pasaran)
+  function autoPruneOldLogs(maxDays = 10, maxAiHist = 50) {
+    try {
+      const todayIso = (typeof getTglHariPkl === "function") ? getTglHariPkl().iso : "";
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(todayIso)) return false;
+      const [yy, mm, dd] = todayIso.split("-").map(Number);
+      const cutMs = Date.UTC(yy, mm - 1, dd) - (maxDays * 86400000);
+      const cutDate = new Date(cutMs);
+      const cutIso = `${cutDate.getUTCFullYear()}-${String(cutDate.getUTCMonth() + 1).padStart(2, "0")}-${String(cutDate.getUTCDate()).padStart(2, "0")}`;
+      let changed = false;
+      const isOldDate = (raw) => {
+        if (!raw) return false;
+        const iso = (typeof normalizeDateIsoJS === "function") ? normalizeDateIsoJS(String(raw)) : "";
+        return /^\d{4}-\d{2}-\d{2}$/.test(iso) && iso < cutIso;
+      };
+      if (Array.isArray(db.rekap_harian)) {
+        const before = db.rekap_harian.length;
+        db.rekap_harian = db.rekap_harian.filter(x => !(x && isOldDate(x.tanggal)));
+        if (db.rekap_harian.length !== before) changed = true;
+      }
+      if (Array.isArray(db.eval_logs)) {
+        const before = db.eval_logs.length;
+        db.eval_logs = db.eval_logs.filter(x => !(x && isOldDate(x.tanggal)));
+        if (db.eval_logs.length !== before) changed = true;
+      }
+      if (Array.isArray(alarmLogs)) {
+        const before = alarmLogs.length;
+        alarmLogs = alarmLogs.filter(x => !(x && isOldDate(x.tanggal || x.tgl)));
+        if (alarmLogs.length !== before) changed = true;
+      }
+      if (db.markets && typeof db.markets === "object") {
+        Object.keys(db.markets).forEach(k => {
+          const m = db.markets[k];
+          if (!m) return;
+          if (Array.isArray(m.riwayat) && m.riwayat.length > maxAiHist) {
+            m.riwayat = m.riwayat.slice(0, maxAiHist);
+            changed = true;
+          }
+          if (Array.isArray(m.paito_hist) && m.paito_hist.length > maxAiHist) {
+            m.paito_hist = m.paito_hist.slice(0, maxAiHist);
+            changed = true;
+          }
+        });
+      }
+      if (changed && typeof saveState === "function") saveState(true);
+      return changed;
+    } catch (_) {
+      return false;
+    }
+  }
+  try { autoPruneOldLogs(10, 50); } catch (_) {}
   window.addEventListener("pagehide", () => { saveState(false); saveUiState(); });
   window.addEventListener("beforeunload", () => { saveState(false); saveUiState(); });
   window.addEventListener("pageshow", () => { if (pollIntervalMs > 0) runOneLiveCycle(); });
@@ -9001,11 +9150,11 @@
       const nowMs = Date.now();
       const lastResetMs = Number(localStorage.getItem(ENGINE_RESET_KEY) || "0");
       if (!forceNow && !lastResetMs) {
-        localStorage.setItem(ENGINE_RESET_KEY, String(nowMs));
+        try { localStorage.setItem(ENGINE_RESET_KEY, String(nowMs)); } catch (_) {}
         return false;
       }
       if (!forceNow && (nowMs - lastResetMs) < ENGINE_RESET_INTERVAL_MS) return false;
-      localStorage.setItem(ENGINE_RESET_KEY, String(nowMs));
+      try { localStorage.setItem(ENGINE_RESET_KEY, String(nowMs)); } catch (_) {}
 
       for (const ck of Object.keys(__engineBacktestCache)) delete __engineBacktestCache[ck];
       if (!isEngineLocked()) activePerspective = "KONSENSUS";
@@ -9085,17 +9234,17 @@
     const jsonStr = JSON.stringify(db);
     if (navigator.share) {
       try {
-        const file = new File([jsonStr], `Sync_Alien_v11_${getTglHariPkl().tgl}.json`, { type: "application/json" });
+        const file = new File([jsonStr], `Sync_Alien_V2_${getTglHariPkl().tgl}.json`, { type: "application/json" });
         if (navigator.canShare && navigator.canShare({ files: [file] })) {
           await navigator.share({ title: "Sync ALIEN ENGINE PRO V2", files: [file] });
           return;
         }
       } catch (e) {}
     }
-    if (navigator.clipboard && window.isSecureContext) {
+    if (jsonStr.length <= 220000 && navigator.clipboard && window.isSecureContext) {
       try {
         await navigator.clipboard.writeText(jsonStr);
-        bhNotify("Data sinkronisasi JSON disalin ke clipboard!");
+        showBackupFloatToast("✅ Data sinkronisasi JSON disalin!", 2000, "ok");
         return;
       } catch (e) {}
     }
@@ -9153,6 +9302,7 @@
     }
     el.textContent = msg;
     el.style.opacity = "1";
+    showBackupFloatToast(msg, 2000, tone);
     _miniToastTimer = setTimeout(() => {
       el.style.opacity = "0";
     }, 2000);
@@ -9160,24 +9310,54 @@
 
   window.forceRefreshFeedNow = async function() {
     const btn = document.getElementById("btn-force-refresh-feed");
+    if (typeof pollInFlight !== "undefined" && pollInFlight) {
+      showMiniToast("⏳ Sedang menarik feed...", "info");
+      return;
+    }
     if (btn) btn.textContent = "⏳ Menarik...";
-    let ok = false;
+    const beforeRekap = Array.isArray(db.rekap_harian) ? db.rekap_harian.length : 0;
+    const beforeLastSig = db && db.markets ? Object.keys(db.markets).map(k => (db.markets[k] && db.markets[k].last_result) || "").join("|") : "";
+    const beforeSuccessTs = Number(typeof lastFeedSuccessTs !== "undefined" ? lastFeedSuccessTs : 0) || 0;
+    let statusTone = "info";
+    let statusMsg = "ℹ️ Sudah terbaru (0 result baru)";
+    let btnDone = "✓ Terbaru";
     try {
-      if (typeof runOneLiveCycle === "function") await runOneLiveCycle();
-      lastFeedSuccessTs = Date.now();
-      updateConnIndicator();
-      ok = true;
-      showMiniToast("✅ Feed live diperbarui", "ok");
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        statusTone = "warn";
+        statusMsg = "⚠️ Tidak ada koneksi internet";
+        btnDone = "⚠️ Offline";
+      } else if (typeof runOneLiveCycle === "function") {
+        await runOneLiveCycle();
+        const afterRekap = Array.isArray(db.rekap_harian) ? db.rekap_harian.length : 0;
+        const afterLastSig = db && db.markets ? Object.keys(db.markets).map(k => (db.markets[k] && db.markets[k].last_result) || "").join("|") : "";
+        const added = Math.max(0, afterRekap - beforeRekap);
+        const afterSuccessTs = Number(typeof lastFeedSuccessTs !== "undefined" ? lastFeedSuccessTs : 0) || 0;
+        const feedResponded = afterSuccessTs > beforeSuccessTs;
+        if (added > 0 || afterLastSig !== beforeLastSig) {
+          lastFeedSuccessTs = Date.now();
+          statusTone = "ok";
+          statusMsg = added > 0 ? `✅ +${added} result baru masuk!` : "✅ Result diperbarui!";
+          btnDone = "✅ Masuk!";
+        } else if (!feedResponded) {
+          statusTone = "warn";
+          statusMsg = "⚠️ Feed belum merespons (cek jaringan / Buka Web)";
+          btnDone = "⚠️ Gagal";
+        } else {
+          statusTone = "info";
+          statusMsg = "ℹ️ Sudah terbaru (0 result baru)";
+          btnDone = "✓ Terbaru";
+        }
+        updateConnIndicator();
+      }
+      showMiniToast(statusMsg, statusTone);
     } catch (e) {
+      statusTone = "warn";
+      btnDone = "⚠️ Gagal";
       showMiniToast("⚠️ Gagal menarik feed live", "warn");
     } finally {
       if (btn) {
-        if (ok) {
-          btn.textContent = "✅ Terbarui";
-          setTimeout(() => { btn.textContent = "🔄 Refresh"; }, 2000);
-        } else {
-          btn.textContent = "🔄 Refresh";
-        }
+        btn.textContent = btnDone;
+        setTimeout(() => { btn.textContent = "🔄 Refresh"; }, 2000);
       }
     }
   };
@@ -9226,7 +9406,7 @@
       body.innerHTML = [
         sec("🧩", "IDENTITAS BUILD", "#38bdf8", [
           ["Versi", "V2.0 (Baseline Clean • Reuse 30M)"],
-          ["Cache SW", "mesin-alien-v11-sep-cache-v38"],
+          ["Cache SW", "alien-engine-pro-v2-cache-v1"],
           ["Storage", "v12_v2 (Terisolasi dari v11 & v10)"]
         ]),
         sec("⚙️", "RUMUS MESIN AKTIF", "#7dd3fc", [
@@ -9247,6 +9427,7 @@
         sec("💾", "DATA & PENYIMPANAN", "#34d399", [
           ["Pasaran Aktif", `${d.mktCount} pasaran`],
           ["Rekap Tersimpan", `${d.rekapCount} baris`],
+          ["Auto-Prune", "Log > 10 hari • AI maks 50"],
           ["Ukuran Lokal", `~${d.sizeStr} • Backup Siap`]
         ])
       ].join("");
@@ -9265,7 +9446,7 @@
       const txt = [
         "ALIEN ENGINE PRO V2 — INFO APLIKASI",
         "Versi: V2.0 (Baseline Clean • Reuse 30M)",
-        "Cache SW: mesin-alien-v11-sep-cache-v38",
+        "Cache SW: alien-engine-pro-v2-cache-v1",
         "Storage: v12_v2 (Terisolasi dari v11 & v10)",
         "Poltar 8D: 4-Fitur Baru + Fitur AJ",
         "Poltar 6D: B16 35% + ST_A 35% + B01 30%",
@@ -9279,6 +9460,7 @@
         `Eval AI v2: ${d.aiEval} | Eval AJ 8D: ${d.ajEval}`,
         `twinMiss: ${d.twinStr}`,
         `Pasaran: ${d.mktCount} | Rekap: ${d.rekapCount} baris`,
+        "Auto-Prune: Log > 10 hari • AI maks 50",
         `Ukuran Lokal: ~${d.sizeStr}`
       ].join("\n");
       const btn = document.getElementById("bh-app-info-copy-btn");
@@ -9287,6 +9469,7 @@
       } else if (typeof bhCopyTextFallback === "function") {
         bhCopyTextFallback(txt);
       }
+      showBackupFloatToast("✅ Info Aplikasi tersalin!", 2000, "ok");
       if (btn) {
         btn.textContent = "✓ Info Tersalin!";
         setTimeout(() => { btn.textContent = "📋 Salin Info"; }, 1800);
@@ -9314,5 +9497,6 @@
     </div>
   </div>
 </div>
+  <div id="bh-backup-float-toast" style="position:fixed; left:50%; bottom:76px; transform:translateX(-50%) translateY(12px); z-index:999999; pointer-events:none; opacity:0; transition:opacity 0.2s ease, transform 0.2s ease; max-width:90vw; padding:10px 16px; border-radius:999px; background:rgba(6,78,59,0.97); border:1.5px solid #34d399; color:#ecfdf5; font-size:12px; font-weight:800; box-shadow:0 8px 24px rgba(0,0,0,0.45); text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
 </body>
 </html>
