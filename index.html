@@ -5803,38 +5803,58 @@
           </div>
           </div>
           ${officialBadge}
-          ${lockNote}
-          ${(() => {
-            const lr = p.learningInfo || getMarketLearning(p.nama);
-            const isRec = lr.mode === "RECOVERY";
-            const badgeBg = isRec ? "#7f1d1d" : "#1e1b4b";
-            const badgeBd = isRec ? "#f87171" : "#818cf8";
-            const badgeTx = isRec ? "#fecaca" : "#c7d2fe";
-            const streakTxt = lr.lossStreak > 0 ? `${lr.lossStreak}x MISS` : (lr.hitStreak > 0 ? `${lr.hitStreak}x HIT` : "Siaga");
-            return `<div style="margin-top:4px; padding:4px 7px; border-radius:6px; background:${badgeBg}; border:1px solid ${badgeBd}; font-size:10px; color:${badgeTx};">🧠 <b>Auto-Skill: ${lr.mode}</b> • Upgrade <b>${lr.upgrades || 0}x</b> • ${streakTxt}${lr.lastReason ? `<div style="color:#94a3b8; margin-top:1px;">${lr.lastReason}</div>` : ""}</div>`;
-          })()}
-        </div>
-        <div style="display:flex; flex-direction:column; align-items:flex-end; gap:5px;">
-          <div style="display:flex; gap:4px;">
-            <input id="alien-add-riw-input" type="text" maxlength="4" placeholder="Result 4D" style="width:76px; padding:6px 8px; border-radius:7px; border:1px solid #475569; background:#0f172a; color:#fbbf24; font-family:monospace; font-weight:900; font-size:12px;" />
-            <button onclick="addHistoryToActiveMarket()" style="padding:6px 9px; border-radius:7px; border:none; background:#10b981; color:#0f172a; font-weight:800; font-size:11px; cursor:pointer;">+ Input</button>
-          </div>
-          <div style="display:flex; gap:4px; flex-wrap:wrap; justify-content:flex-end;">
-            <button id="btn-save-pred" onclick="saveCurrentPredictionSnapshot()" style="padding:6px 9px; border-radius:7px; border:none; background:#0284c7; color:#fff; font-weight:800; font-size:11px; cursor:pointer;">🔒 Kunci</button>
-            <button onclick="evaluateActiveMarketNow()" style="padding:6px 9px; border-radius:7px; border:1px solid ${alreadyEvaluatedCurrent ? "#10b981" : "#fbbf24"}; background:${alreadyEvaluatedCurrent ? "#064e3b" : "#78350f"}; color:${alreadyEvaluatedCurrent ? "#6ee7b7" : "#fde047"}; font-weight:800; font-size:11px; cursor:pointer;">${alreadyEvaluatedCurrent ? `✓ Sudah Dievaluasi (${official.result})` : `⚡ Evaluasi (${official ? official.result : p.last4})`}</button>
-          </div>
         </div>
       </div>
     `;
 
     const pBar = document.getElementById("bh-perspective-bar");
     if (pBar) {
-      pBar.innerHTML = `
-        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px; flex-wrap:wrap;">
-          <span style="font-size:11px; font-weight:900; color:#7dd3fc; line-height:1.25;">🧭 MESIN PREDIKSI PRO • <span style="color:#fbbf24;">⚡ Konsensus 10-Mesin</span></span>
-        </div>
-        <div style="font-size:10px; color:#94a3b8; line-height:1.4;">${p.perspectiveNote || ""}</div>
-      `;
+      const _curModeN = [8, 6, 5, 4].includes(Number(p.poltarDigitCount || poltarDigitCount)) ? Number(p.poltarDigitCount || poltarDigitCount) : 8;
+      const _evList = Array.isArray(db.eval_logs) ? db.eval_logs : [];
+      const _prevEvMode = _evList.find(x => x && x.pasaran === p.nama && (Number(x.poltarDigitCount) || 8) === _curModeN);
+      const _prevEv = _prevEvMode || _evList.find(x => x && x.pasaran === p.nama);
+      pBar.style.display = "block";
+      if (_prevEv && _prevEv.poltar8Str) {
+        const _evModeN = Number(_prevEv.poltarDigitCount) || 8;
+        const _evDigs = String(_prevEv.hasil === null || _prevEv.hasil === undefined ? "" : _prevEv.hasil).replace(/\D/g, "");
+        const _evGroups = String(_prevEv.poltar8Str).replace(/\s*[×,]\s*/g, "*").split("*");
+        const _evHtml = _evGroups.map((grp, sIdx) => {
+          const targetD = _evDigs[sIdx];
+          return grp.split("").map(ch =>
+            (/\d/.test(ch) && targetD !== undefined && ch === targetD)
+              ? `<span style="color:#4ade80; font-weight:900;">${ch}</span>`
+              : `<span style="color:#cbd5e1; opacity:0.85;">${ch}</span>`
+          ).join("");
+        }).join(`<span style="color:#64748b;">*</span>`);
+        const _evSlotPill = (lbl, isHit, dg) => isHit
+          ? `<div style="text-align:center; padding:5px 4px; border-radius:8px; background:rgba(6,95,70,0.68); border:1px solid rgba(52,211,153,0.55); color:#6ee7b7; font-size:10.5px; font-weight:900; font-family:monospace;">✓ ${lbl} ${dg !== undefined ? dg : "-"}</div>`
+          : `<div style="text-align:center; padding:5px 4px; border-radius:8px; background:rgba(30,41,59,0.72); border:1px solid rgba(148,163,184,0.22); color:#94a3b8; font-size:10.5px; font-weight:800; font-family:monospace;">✕ ${lbl} ${dg !== undefined ? dg : "-"}</div>`;
+        const _modeNote = (_evModeN !== _curModeN) ? ` <span style="color:#94a3b8; font-weight:600;">(terakhir ${_evModeN}D)</span>` : "";
+        const _evIsHit = Boolean(_prevEv.poltar8_2dHit || _prevEv.poltar8_3dHit || _prevEv.poltar8_4dHit);
+        const _evResBadge = _evDigs
+          ? (_evIsHit
+            ? `<span style="padding:2px 8px; border-radius:999px; background:rgba(120,53,15,0.48); border:1px solid rgba(251,191,36,0.55); color:#fbbf24; font-size:10px; font-weight:900; font-family:monospace; white-space:nowrap;">Result: ${_evDigs}</span>`
+            : `<span style="padding:2px 8px; border-radius:999px; background:rgba(127,29,29,0.52); border:1px solid rgba(248,113,113,0.45); color:#fca5a5; font-size:10px; font-weight:900; font-family:monospace; white-space:nowrap;">Result: ${_evDigs}</span>`)
+          : "";
+        pBar.innerHTML = `
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:5px; flex-wrap:wrap;">
+            <span style="font-size:10px; font-weight:900; color:#cbd5e1; letter-spacing:0.3px;">EVALUASI KEMARIN${_modeNote}</span>
+            ${_evResBadge}
+          </div>
+          <div style="font-size:11px; color:#cbd5e1; margin-bottom:6px; font-family:monospace; white-space:nowrap; overflow-x:auto;">Poltar ${_evModeN}D: <b>${_evHtml}</b></div>
+          <div style="display:grid; grid-template-columns:repeat(4, 1fr); gap:5px;">
+            ${_evSlotPill("AS", Boolean(_prevEv.hitAs8), _evDigs[0])}
+            ${_evSlotPill("KOP", Boolean(_prevEv.hitKop8), _evDigs[1])}
+            ${_evSlotPill("KEP", Boolean(_prevEv.hitKep8), _evDigs[2])}
+            ${_evSlotPill("EKOR", Boolean(_prevEv.hitEko8), _evDigs[3])}
+          </div>
+        `;
+      } else {
+        pBar.innerHTML = `
+          <div style="font-size:10px; font-weight:900; color:#94a3b8; margin-bottom:2px; letter-spacing:0.3px;">EVALUASI KEMARIN</div>
+          <div style="font-size:10.5px; color:#64748b;">Belum ada evaluasi sebelumnya untuk pasaran ini.</div>
+        `;
+      }
     }
 
     // RENDER KARTU POLTAR 8 DIGIT (AS 8D, KOP 8D, KEP 8D, EKOR 8D -> 4D / 3D / 2D)
